@@ -1,0 +1,4 @@
+/dist/
+/lark-watch
+*.test
+.DS_Store
