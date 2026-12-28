@@ -109,7 +109,11 @@ func ParseDuration(raw string, fallback time.Duration, label string) (time.Durat
 		if math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 || sec > maxDurationSec {
 			return 0, fmt.Errorf("--%s 需要 0 到 %d 秒之间的有限非负数，当前值：%s", label, maxDurationSec, raw)
 		}
-		return time.Duration(math.Round(sec * float64(time.Second))), nil
+		d := time.Duration(math.Round(sec * float64(time.Second)))
+		if sec > 0 && d == 0 {
+			return 0, fmt.Errorf("--%s 过小（不足 1ns），请传 0 或有效正时长，当前值：%s", label, raw)
+		}
+		return d, nil
 	}
 	d, err := time.ParseDuration(raw)
 	if err != nil || d < 0 || d > time.Duration(maxDurationSec)*time.Second {

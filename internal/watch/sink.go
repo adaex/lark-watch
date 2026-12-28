@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -68,8 +69,10 @@ func (s *ExecSink) Deliver(ctx context.Context, payload string, meta BatchMeta) 
 	if waitDelay <= 0 {
 		waitDelay = 300 * time.Millisecond
 	}
+	var canceled atomic.Bool
 	cmd.WaitDelay = waitDelay
 	cmd.Cancel = func() error {
+		canceled.Store(true)
 		if cmd.Process == nil {
 			return nil
 		}
@@ -81,7 +84,7 @@ func (s *ExecSink) Deliver(ctx context.Context, payload string, meta BatchMeta) 
 	}
 	pid := cmd.Process.Pid
 	err := cmd.Wait()
-	if ctx.Err() != nil {
+	if canceled.Load() {
 		// 取消后补一次进程组 SIGKILL，防止 shell 孙子进程残留
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}

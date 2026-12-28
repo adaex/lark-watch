@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -119,6 +120,17 @@ func prescanMeta(args []string) string {
 	return ""
 }
 
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (lw *lockedWriter) Write(p []byte) (int, error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	return lw.w.Write(p)
+}
+
 func runCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		_, _ = io.WriteString(stdout, helpText)
@@ -137,14 +149,20 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	opts, chats, err := parseOptions(args, stdout, stderr)
+	lw := &lockedWriter{w: stderr}
+	execStderr := stderr
+	if _, isFile := stderr.(*os.File); !isFile {
+		execStderr = lw
+	}
+
+	opts, chats, err := parseOptions(args, stdout, execStderr)
 	if err != nil {
 		var ue *userError
 		if errors.As(err, &ue) {
-			_, _ = fmt.Fprintln(stderr, ue.msg)
+			_, _ = fmt.Fprintln(lw, ue.msg)
 			return 2
 		}
-		_, _ = fmt.Fprintln(stderr, err)
+		_, _ = fmt.Fprintln(lw, err)
 		return 1
 	}
 
@@ -153,17 +171,17 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		timeoutLabel = watch.FormatDurationArg(opts.Timeout)
 	}
 	opts.OnReady = func(string) {
-		_, _ = fmt.Fprintf(stderr,
+		_, _ = fmt.Fprintf(lw,
 			"监听中:app=%s 群=%d 个(%s) 防抖=%s 首批封顶=%s 总超时=%s\n",
 			opts.App, len(chats), strings.Join(chats, ","),
 			formatWindow(opts.Debounce), formatWindow(opts.MaxWait), timeoutLabel,
 		)
 	}
 	opts.OnWarn = func(msg string) {
-		_, _ = fmt.Fprintf(stderr, "warn: %s\n", msg)
+		_, _ = fmt.Fprintf(lw, "warn: %s\n", msg)
 	}
 	opts.OnCLIStderr = func(line string) {
-		_, _ = fmt.Fprintln(stderr, line)
+		_, _ = fmt.Fprintln(lw, line)
 	}
 
 	res := watch.Run(opts)
@@ -177,20 +195,20 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		if res.Delivered > 0 && !res.StdoutBroken {
 			partial = "；已交付部分消息，处理后请回读补漏"
 		}
-		_, _ = fmt.Fprintf(stderr, "监听失败%s%s\n", reason, partial)
+		_, _ = fmt.Fprintf(lw, "监听失败%s%s\n", reason, partial)
 		return 1
 	case watch.StatusSignal:
-		_, _ = fmt.Fprintf(stderr, "被信号叫停（收到 %d 条，消息可能未收全），处理完即停，不要自动重启\n", res.Total)
+		_, _ = fmt.Fprintf(lw, "被信号叫停（收到 %d 条，消息可能未收全），处理完即停，不要自动重启\n", res.Total)
 		return 3
 	default:
 		if res.Total == 0 {
-			_, _ = fmt.Fprintln(stderr, "没等到消息（timeout），需要继续时重挂")
+			_, _ = fmt.Fprintln(lw, "没等到消息（timeout），需要继续时重挂")
 			return 4
 		}
 		if opts.ExecMode && res.Delivered != res.Total {
-			_, _ = fmt.Fprintf(stderr, "%d 条（成功交付 %d 条）\n", res.Total, res.Delivered)
+			_, _ = fmt.Fprintf(lw, "%d 条（成功交付 %d 条）\n", res.Total, res.Delivered)
 		} else {
-			_, _ = fmt.Fprintf(stderr, "%d 条\n", res.Total)
+			_, _ = fmt.Fprintf(lw, "%d 条\n", res.Total)
 		}
 		return 0
 	}

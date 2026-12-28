@@ -65,6 +65,7 @@ class LarkWatch < Formula
   end
 end
 EOF
+chmod 644 "$TMP_RB"
 mv -f "$TMP_RB" "$TAP_DIR/Formula/lark-watch.rb"
 TMP_RB=""
 

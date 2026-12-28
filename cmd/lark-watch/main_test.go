@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/adaex/lark-watch/internal/watch"
 )
 
 var testBinary string
@@ -174,6 +176,13 @@ func runFakeCLI(mode string) int {
 		emitReady()
 		fmt.Println(makeEventJSON("oc_a", "om_1", "trigger"))
 		<-sigCh
+		return 0
+
+	case "one_event_immediate_exit":
+		// 吐出事件后立即自然退出，使该事件落在 done: 收尾阶段才触发 --exec
+		emitReady()
+		fmt.Println(makeEventJSON("oc_a", "om_1", "tail-event"))
+		fmt.Fprintln(os.Stderr, "[event] exited — received 1 event(s) (reason: timeout)")
 		return 0
 	}
 	return 1
@@ -377,7 +386,7 @@ func TestExecSerialCoalesceEnvAndSelfStop(t *testing.T) {
 		t.Fatalf("expected both batches executed, got %q", string(fraw))
 	}
 
-	// exec 内部通过 LARK_WATCH_PID 优雅反杀 lark-watch（模拟 hc-deliver.sh 收到 3/11）
+	// exec 内部通过 LARK_WATCH_PID 发送 SIGTERM 主动优雅终止 lark-watch
 	code, _, errOut = runWatch(t, "stream_batches", nil,
 		"--app", "demo", "--chats", "oc_a,oc_b",
 		"--debounce", "50ms", "--max-wait", "300ms", "--timeout", "5",
@@ -438,7 +447,7 @@ func TestUnboundedTimeoutZeroAndSIGHUPThenSIGTERMGraceful(t *testing.T) {
 		t.Fatal("timed out waiting for ready")
 	}
 
-	// 模拟 hc kill：0ms 发 SIGHUP，50ms 后发 SIGTERM —— 不应升级 SIGKILL，fake CLI 应优雅收尾写下 graceful:terminated
+	// 模拟终端托管器级联终止：0ms 发 SIGHUP，50ms 后发 SIGTERM —— 不应升级 SIGKILL，fake CLI 应优雅收尾写下 graceful:terminated
 	_ = cmd.Process.Signal(syscall.SIGHUP)
 	time.Sleep(50 * time.Millisecond)
 	_ = cmd.Process.Signal(syscall.SIGTERM)
@@ -609,6 +618,111 @@ func TestExecCancelOnSignalNoOrphan(t *testing.T) {
 	if syscall.Kill(sleepPID, 0) == nil {
 		_ = syscall.Kill(sleepPID, syscall.SIGKILL)
 		t.Fatalf("exec grandchild sleep pid %d survived cancel", sleepPID)
+	}
+}
+
+func TestFinalExecCancelOnSignal(t *testing.T) {
+	dir := t.TempDir()
+	sleepPIDFile := filepath.Join(dir, "final_sleep.pid")
+	self, _ := os.Executable()
+	cliJSON, _ := json.Marshal([]string{self})
+
+	// debounce 设大（5s），让假 CLI 立即退出并在 done: 收尾阶段启动慢 exec
+	execCmd := fmt.Sprintf(`sleep 60 & echo $! > %q; wait`, sleepPIDFile)
+	cmd := exec.Command(testBinary,
+		"--app", "demo", "--chats", "oc_a", "--debounce", "5s", "--max-wait", "5s", "--timeout", "10",
+		"--exec", execCmd,
+	)
+	cmd.Env = append(os.Environ(),
+		"LARK_WATCH_CLI="+string(cliJSON),
+		"FAKE_LARK_CLI_MODE=one_event_immediate_exit",
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var sleepPID int
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(sleepPIDFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+				sleepPID = pid
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if sleepPID == 0 {
+		_ = cmd.Process.Kill()
+		t.Fatal("timed out waiting for final slow exec PID")
+	}
+
+	start := time.Now()
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	err := cmd.Wait()
+	elapsed := time.Since(start)
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	}
+	if code != 3 {
+		t.Fatalf("expected exit 3 when signaling during final exec, got %d", code)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("final exec cancel took too long: %v", elapsed)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if syscall.Kill(sleepPID, 0) == nil {
+		_ = syscall.Kill(sleepPID, syscall.SIGKILL)
+		t.Fatalf("final exec grandchild pid %d survived cancel", sleepPID)
+	}
+}
+
+func TestRunCLIConcurrentStderrBufferNoRace(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliJSON, _ := json.Marshal([]string{self})
+	t.Setenv("LARK_WATCH_CLI", string(cliJSON))
+	t.Setenv("FAKE_LARK_CLI_MODE", "noise_and_event")
+	t.Setenv("LARK_WATCH_GRACE_MS", "400")
+
+	var outBuf, errBuf bytes.Buffer
+	code := runCLI([]string{
+		"--app", "demo", "--chats", "oc_a", "--debounce", "40ms", "--max-wait", "200ms",
+	}, &outBuf, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d stderr:\n%s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "监听中:app=demo") || !strings.Contains(errBuf.String(), "非 JSON 行") {
+		t.Fatalf("unexpected stderr:\n%s", errBuf.String())
+	}
+}
+
+func TestWatchResultUndeliveredOnExecFailure(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliJSON, _ := json.Marshal([]string{self})
+	t.Setenv("LARK_WATCH_CLI", string(cliJSON))
+	t.Setenv("FAKE_LARK_CLI_MODE", "stream_batches")
+	t.Setenv("LARK_WATCH_GRACE_MS", "400")
+
+	res := watch.Run(watch.Options{
+		App:        "demo",
+		Jq:         `select(.chat_id=="oc_a" or .chat_id=="oc_b")`,
+		Debounce:   60 * time.Millisecond,
+		MaxWait:    300 * time.Millisecond,
+		Timeout:    5 * time.Second,
+		RenderMode: "ndjson",
+		Continuous: true,
+		ExecMode:   true,
+		Sink:       &watch.ExecSink{Command: `[ "$LARK_WATCH_SEQ" != "1" ]`},
+	})
+	if res.Status != watch.StatusOK || res.Total != 3 || res.Delivered != 2 || res.Undelivered != 1 {
+		t.Fatalf("unexpected result: %+v (want Total=3 Delivered=2 Undelivered=1)", res)
 	}
 }
 

@@ -254,6 +254,7 @@ func Run(opts Options) Result {
 		pending            []Event
 		total              int
 		delivered          int
+		undelivered        int
 		seq                int
 		delivering         bool
 		ready              bool
@@ -325,6 +326,7 @@ func Run(opts Options) Result {
 			delivered += res.count
 			return
 		}
+		undelivered += res.count
 		if opts.ExecMode {
 			if !signaled {
 				onWarn(fmt.Sprintf("exec 批次 #%d 失败：%v", res.seq, res.err))
@@ -338,6 +340,35 @@ func Run(opts Options) Result {
 		runtimeErr = res.err
 		if active {
 			finish()
+		}
+	}
+
+	handleSig := func(sig os.Signal) {
+		signaled = true
+		seenSignals[sig]++
+		// 仅同一信号重复到达（如连续按两次 Ctrl-C）才升级 SIGKILL；
+		// 避免把终端托管器依次发出的 SIGHUP -> SIGTERM 误判为二次中断
+		if seenSignals[sig] >= 2 {
+			cancelDeliver()
+			killGroup(syscall.SIGKILL)
+		} else if !sigShutdownStarted {
+			sigShutdownStarted = true
+			cancelDeliver()
+			finish()
+			armGrace()
+		}
+	}
+
+	drainSig := func() bool {
+		got := false
+		for {
+			select {
+			case <-sigCh:
+				signaled = true
+				got = true
+			default:
+				return got
+			}
 		}
 	}
 
@@ -384,8 +415,14 @@ func Run(opts Options) Result {
 			}
 
 		case res := <-deliverDone:
+			// 先排空可能与 deliverDone 同时就绪的终止信号（如 --exec 内部刚发了 SIGTERM）
+			select {
+			case sig := <-sigCh:
+				handleSig(sig)
+			default:
+			}
 			handleDeliverRes(res, true)
-			if !shuttingDown && len(pending) > 0 {
+			if !shuttingDown && !signaled && len(pending) > 0 {
 				startDeliver()
 			}
 
@@ -410,19 +447,7 @@ func Run(opts Options) Result {
 			killGroup(syscall.SIGKILL)
 
 		case sig := <-sigCh:
-			signaled = true
-			seenSignals[sig]++
-			// 仅同一信号重复到达（如连续按两次 Ctrl-C）才升级 SIGKILL；
-			// 避免把终端托管器依次发出的 SIGHUP -> SIGTERM 误判为二次中断
-			if seenSignals[sig] >= 2 {
-				cancelDeliver()
-				killGroup(syscall.SIGKILL)
-			} else if !sigShutdownStarted {
-				sigShutdownStarted = true
-				cancelDeliver()
-				finish()
-				armGrace()
-			}
+			handleSig(sig)
 
 		case waitErr = <-waitCh:
 			goto done
@@ -432,6 +457,9 @@ func Run(opts Options) Result {
 done:
 	stopAllTimers()
 	closeQuiet(stdinPipe)
+	if drainSig() {
+		cancelDeliver()
+	}
 
 	// waitCh 仅在 stdout/stderr 读取协程结束后触发，此时 eventCh 已关闭；
 	// 排空可能与 waitCh 同时就绪的残留事件和 ready 信号
@@ -450,21 +478,39 @@ done:
 		}
 	}
 
-	// 等待在途的持续模式交付完成
+	// 等待在途的持续模式交付完成；若期间收到外部终止信号，立即取消在途 --exec
 	if opts.Continuous {
-		if delivering {
-			handleDeliverRes(<-deliverDone, false)
+		// 非 --exec 模式下 lark-cli 已退出且 StdoutSink 不响应 ctx 取消：
+		// 若已收到信号，停止拦截信号以便二次信号能直接中断阻塞的 stdout 写入
+		if !opts.ExecMode && signaled && ownSigCh != nil {
+			signal.Stop(ownSigCh)
+			ownSigCh = nil
+		}
+		for delivering {
+			select {
+			case res := <-deliverDone:
+				drainSig()
+				handleDeliverRes(res, false)
+			case <-sigCh:
+				signaled = true
+				cancelDeliver()
+				if !opts.ExecMode && ownSigCh != nil {
+					signal.Stop(ownSigCh)
+					ownSigCh = nil
+				}
+			}
 		}
 		close(deliverCh)
 		workerWG.Wait()
 	}
 
+	drainSig()
+
 	// 收尾交付残余事件（无状态不回放，能交则交；--exec 被信号叫停时不再新起外部进程）
-	undelivered := 0
 	if len(pending) > 0 {
 		if opts.ExecMode && signaled {
-			undelivered = len(pending)
-			onWarn(fmt.Sprintf("被信号叫停，尚有 %d 条未交付消息，请回读补漏", undelivered))
+			undelivered += len(pending)
+			onWarn(fmt.Sprintf("被信号叫停，尚有 %d 条未交付消息，请回读补漏", len(pending)))
 		} else if !stdoutBroken {
 			seq++
 			payload := Render(pending, opts.RenderMode)
@@ -475,27 +521,64 @@ done:
 				Chats:      UniqueChats(pending),
 				Count:      len(pending),
 			}
-			if err := opts.Sink.Deliver(context.Background(), payload, meta); err != nil {
+			var err error
+			if opts.ExecMode {
+				// 收尾 --exec 同样响应外部信号，避免自然超时后最后一批慢命令无法打断
+				finalCtx, cancelFinal := context.WithCancel(context.Background())
+				finalDone := make(chan struct{})
+				var finalSignaled bool
+				var finalWG sync.WaitGroup
+				finalWG.Add(1)
+				go func() {
+					defer finalWG.Done()
+					select {
+					case <-sigCh:
+						finalSignaled = true
+						cancelFinal()
+					case <-finalDone:
+					}
+				}()
+				err = opts.Sink.Deliver(finalCtx, payload, meta)
+				close(finalDone)
+				finalWG.Wait()
+				cancelFinal()
+				if finalSignaled {
+					signaled = true
+				}
+				drainSig()
+			} else {
+				// lark-cli 进程组已退出无孤儿风险；排空已缓冲信号后停止拦截，避免下游慢管道写阻塞时无法中断
+				drainSig()
+				if ownSigCh != nil {
+					signal.Stop(ownSigCh)
+					ownSigCh = nil
+				}
+				err = opts.Sink.Deliver(context.Background(), payload, meta)
+			}
+			if err != nil {
 				if opts.ExecMode {
-					undelivered = len(pending)
-					onWarn(fmt.Sprintf("exec 批次 #%d 失败：%v", seq, err))
+					undelivered += len(pending)
+					if !signaled {
+						onWarn(fmt.Sprintf("exec 批次 #%d 失败：%v", seq, err))
+					}
 				} else {
 					if errors.Is(err, syscall.EPIPE) {
 						stdoutBroken = true
 						onWarn("stdout 读者已关闭（EPIPE），退出")
 					}
 					runtimeErr = err
-					undelivered = len(pending)
+					undelivered += len(pending)
 				}
 			} else {
 				delivered += len(pending)
 			}
 		} else {
-			undelivered = len(pending)
+			undelivered += len(pending)
 		}
 	}
 
-	status := classifyStatus(runtimeErr, signaled, ready, shuttingDown, waitErr)
+	drainSig()
+	status := classifyStatus(runtimeErr, signaled, ready, shuttingDown, opts.Timeout == 0, waitErr)
 	return Result{
 		Total:        total,
 		Delivered:    delivered,
@@ -505,7 +588,7 @@ done:
 	}
 }
 
-func classifyStatus(runtimeErr error, signaled, ready, shuttingDown bool, waitErr error) Status {
+func classifyStatus(runtimeErr error, signaled, ready, shuttingDown, unbounded bool, waitErr error) Status {
 	if runtimeErr != nil {
 		return StatusError
 	}
@@ -515,19 +598,10 @@ func classifyStatus(runtimeErr error, signaled, ready, shuttingDown bool, waitEr
 	if !ready {
 		return StatusError
 	}
-	if shuttingDown || waitErr == nil || exitedBySIGTERM(waitErr) {
+	if shuttingDown || (!unbounded && waitErr == nil) {
 		return StatusOK
 	}
 	return StatusError
-}
-
-func exitedBySIGTERM(err error) bool {
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) {
-		return false
-	}
-	ws, ok := exitErr.Sys().(syscall.WaitStatus)
-	return ok && ws.Signaled() && ws.Signal() == syscall.SIGTERM
 }
 
 func readLines(r io.Reader, handle func(string)) {

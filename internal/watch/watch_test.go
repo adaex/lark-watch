@@ -1,6 +1,7 @@
 package watch
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -86,6 +87,7 @@ func TestParseDuration(t *testing.T) {
 		{"500ms", 0, 500 * time.Millisecond, false},
 		{"24h", 0, 24 * time.Hour, false},
 		{"0s", 1 * time.Second, 0, false},
+		{"1e-12", 0, 0, true},
 		{"-1", 0, 0, true},
 		{"-5s", 0, 0, true},
 		{"NaN", 0, 0, true},
@@ -123,12 +125,17 @@ func TestParseEventLineAndRender(t *testing.T) {
 		t.Fatalf("expected valid event 2, got ok=%v warn=%q", ok, warn)
 	}
 
-	// 非 JSON 与非目标类型应返回 warn
+	// 非 JSON 与非目标类型应返回准确 warn（含字段形状不同的非目标 JSON）
 	if _, ok, w := ParseEventLine("plain log"); ok || !strings.Contains(w, "非 JSON 行") {
 		t.Fatalf("expected non-json warn, got ok=%v warn=%q", ok, w)
 	}
-	if _, ok, w := ParseEventLine(`{"type":"other.event"}`); ok || !strings.Contains(w, "非 "+EventKey) {
+	if _, ok, w := ParseEventLine(`{"type":"other.event","content":{"nested":1},"mentions":"x"}`); ok || !strings.Contains(w, "非 "+EventKey) {
 		t.Fatalf("expected wrong event type warn, got ok=%v warn=%q", ok, w)
+	}
+	// 合法目标事件若个别字段类型异常，仍应保留原样 ndjson 而不误丢
+	oddRaw := `{"type":"im.message.receive_v1","chat_id":"oc_a","message_id":"om_9","sender_id":"ou_1","content":{"text":"fallback"},"mentions":"bad"}`
+	if evOdd, ok, w := ParseEventLine(oddRaw); !ok || w != "" || string(evOdd.Raw) != oddRaw || evOdd.Content != `{"text":"fallback"}` {
+		t.Fatalf("expected lenient parse for valid event type, got ok=%v warn=%q ev=%+v", ok, w, evOdd)
 	}
 
 	// ndjson 无损保留额外字段且不转义 HTML
@@ -181,5 +188,34 @@ func TestRenderTextWrapLongMultibyteLine(t *testing.T) {
 	// 第二行正文应带 4 空格续行缩进
 	if !strings.HasPrefix(lines[2], "    ") {
 		t.Errorf("expected 4-space continuation indent on wrapped line, got %q", lines[2][:10])
+	}
+}
+
+func TestClassifyStatus(t *testing.T) {
+	cases := []struct {
+		name         string
+		runtimeErr   error
+		signaled     bool
+		ready        bool
+		shuttingDown bool
+		unbounded    bool
+		waitErr      error
+		want         Status
+	}{
+		{"runtime error takes precedence", errors.New("boom"), true, true, true, false, nil, StatusError},
+		{"signaled returns signal", nil, true, true, true, true, errors.New("exit 1"), StatusSignal},
+		{"not ready returns error", nil, false, false, false, false, nil, StatusError},
+		{"bounded clean timeout ok", nil, false, true, false, false, nil, StatusOK},
+		{"unbounded unexpected clean exit is error", nil, false, true, false, true, nil, StatusError},
+		{"unbounded self shutdown ok", nil, false, true, true, true, errors.New("sigterm"), StatusOK},
+		{"external kill without shutdown is error", nil, false, true, false, false, errors.New("signal: terminated"), StatusError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyStatus(tc.runtimeErr, tc.signaled, tc.ready, tc.shuttingDown, tc.unbounded, tc.waitErr)
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

@@ -92,14 +92,81 @@ func ParseEventLine(line string) (ev Event, ok bool, warn string) {
 	if s[0] != '{' {
 		return Event{}, false, fmt.Sprintf("非 JSON 行，已跳过：%s", truncateRunes(s, 200))
 	}
-	if err := json.Unmarshal([]byte(s), &ev); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(s), &fields); err != nil || fields == nil {
 		return Event{}, false, fmt.Sprintf("非 JSON 行，已跳过：%s", truncateRunes(s, 200))
 	}
-	if ev.Type != EventKey {
+	evType := decodeStringField(fields["type"])
+	if evType != EventKey {
 		return Event{}, false, fmt.Sprintf("非 %s 事件，已跳过：%s", EventKey, truncateRunes(s, 200))
 	}
-	ev.Raw = []byte(s)
+	ev = Event{
+		Raw:         []byte(s),
+		Type:        evType,
+		ChatID:      decodeStringField(fields["chat_id"]),
+		ThreadID:    decodeStringField(fields["thread_id"]),
+		MessageID:   decodeStringField(fields["message_id"]),
+		SenderID:    decodeStringField(fields["sender_id"]),
+		SenderType:  decodeStringField(fields["sender_type"]),
+		MessageType: decodeStringField(fields["message_type"]),
+		Content:     decodeContentField(fields["content"]),
+		ReplyTo:     decodeStringField(fields["reply_to"]),
+		RootID:      decodeStringField(fields["root_id"]),
+		Mentions:    decodeMentionsField(fields["mentions"]),
+	}
+	if rawTS, exists := fields["create_time"]; exists {
+		_ = ev.CreateTime.UnmarshalJSON(rawTS)
+	}
 	return ev, true, ""
+}
+
+func decodeStringField(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	return ""
+}
+
+func decodeContentField(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	b := bytes.TrimSpace(raw)
+	if bytes.Equal(b, []byte("null")) {
+		return ""
+	}
+	return string(b)
+}
+
+func decodeMentionsField(raw json.RawMessage) []*Mention {
+	if len(raw) == 0 {
+		return nil
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(raw, &rawItems); err != nil {
+		return nil
+	}
+	out := make([]*Mention, 0, len(rawItems))
+	for _, item := range rawItems {
+		var m Mention
+		if err := json.Unmarshal(item, &m); err != nil {
+			continue
+		}
+		if bytes.Equal(bytes.TrimSpace(item), []byte("null")) {
+			continue
+		}
+		mc := m
+		out = append(out, &mc)
+	}
+	return out
 }
 
 // Render 按指定模式渲染事件批次
