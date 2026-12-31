@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -29,24 +29,20 @@ jobs:
           build_target() {
             local goos=$1
             local goarch=$2
-            local sign=$3
             local stage="dist/pkg_${goos}_${goarch}"
             mkdir -p "$stage"
             CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
               go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" \
               -o "${stage}/lark-watch" ./cmd/lark-watch
-            if [ "$sign" = "yes" ]; then
-              codesign --force --sign - --identifier local.lark-watch "${stage}/lark-watch"
-            fi
             cp LICENSE README.md "$stage/"
             tar -C "$stage" -czf "dist/lark-watch_${VERSION}_${goos}_${goarch}.tar.gz" lark-watch LICENSE README.md
           }
 
-          build_target darwin arm64 yes
-          build_target linux amd64 no
-          build_target linux arm64 no
+          build_target darwin arm64
+          build_target linux amd64
+          build_target linux arm64
 
-          (cd dist && shasum -a 256 lark-watch_"${VERSION}"_*.tar.gz > checksums.txt)
+          (cd dist && sha256sum lark-watch_"${VERSION}"_*.tar.gz > checksums.txt)
           cat dist/checksums.txt
 
       - name: Publish GitHub Release
